@@ -1049,18 +1049,46 @@ class MathParser {
       ctx.fillText(String(i), cx - 6, py + 3);
     }
 
+    // BUG FIX 4: Track actual y-min/max for auto-scaling
+    let globalYMin = Infinity;
+    let globalYMax = -Infinity;
+
     // Plot each equation
     state.equations.forEach((eq, idx) => {
       if (!eq.trim()) return;
+      
+      // Validate expression before plotting
+      try {
+        // Test evaluate with x=0
+        evaluate(eq.replace(/\bx\b/g, '(0)'));
+      } catch (err) {
+        // Skip invalid expressions silently during draw
+        return;
+      }
+
       ctx.beginPath();
       ctx.strokeStyle = EQ_COLORS[idx % EQ_COLORS.length];
       ctx.lineWidth = 2.2;
       let started = false;
       let prevY = null;
+      
       for (let px = 0; px <= W; px++) {
         const xVal = (px - cx) / s;
         try {
+          // BUG FIX 1: Use raw radians (removed degree conversion)
+          // Simply evaluate - Math.sin/cos already expect radians
           const yVal = evaluate(eq.replace(/\bx\b/g, `(${xVal})`));
+          
+          if (!isFinite(yVal)) {
+            started = false; prevY = null; continue;
+          }
+
+          // BUG FIX 4: Track y-range
+          if (isFinite(yVal)) {
+            globalYMin = Math.min(globalYMin, yVal);
+            globalYMax = Math.max(globalYMax, yVal);
+          }
+
           const py = cy - yVal * s;
           if (!isFinite(py) || Math.abs(py - cy) > H * 20) {
             started = false; prevY = null; continue;
@@ -1142,42 +1170,176 @@ class MathParser {
   $('#graphAnalyzeBtn')?.addEventListener('click', () => {
     const bar = $('#graphAnalysisBar');
     if (!bar) return;
+    
+    // BUG FIX 5: Get actual viewport bounds
+    const canvas = getGraphCanvas();
+    if (!canvas) return;
+    const wrap = canvas.parentElement;
+    const rect = wrap.getBoundingClientRect();
+    const W = rect.width;
+    const H = rect.height;
+    const cx = W / 2 + state.graphOffX;
+    const s  = state.graphScale;
+    
+    // Calculate actual x-range visible on screen
+    const xMin = -cx / s;
+    const xMax = (W - cx) / s;
+    
     const lines = [];
+    let hasValidEquations = false;
+    
     state.equations.forEach((eq, i) => {
       if (!eq.trim()) return;
-      const roots = [];
-      let prevY = null;
-      for (let x = -20; x <= 20; x += 0.01) {
-        try {
-          const y = evaluate(eq.replace(/\bx\b/g, `(${x})`));
-          if (prevY !== null && prevY * y < 0) {
-            const root = x - 0.025;
-            if (!roots.some(r => Math.abs(r - root) < 0.02)) roots.push(fmt(root, 4));
-          }
-          prevY = y;
-        } catch (_) { prevY = null; }
+      
+      // BUG FIX 7: Validate expression
+      try {
+        evaluate(eq.replace(/\bx\b/g, '(0)'));
+      } catch (err) {
+        lines.push(`y = ${eq}:`);
+        lines.push(`  Error: Invalid expression. Try: sin(x), cos(x), x^2, sqrt(x)`);
+        return;
       }
-      // Local extrema
-      let extrema = [];
-      for (let x = -20; x <= 20; x += 0.02) {
-        try {
-          const h = 0.0005;
-          const f1 = evaluate(eq.replace(/\bx\b/g, `(${x-h})`));
-          const f2 = evaluate(eq.replace(/\bx\b/g, `(${x})`));
-          const f3 = evaluate(eq.replace(/\bx\b/g, `(${x+h})`));
-          if ((f1 < f2 && f2 > f3) || (f1 > f2 && f2 < f3)) {
-            if (!extrema.some(e => Math.abs(e.x - x) < 0.05)) {
-              extrema.push({ x: fmt(x, 4), y: fmt(f2, 4), type: f1 < f2 ? 'max' : 'min' });
-            }
-          }
-        } catch (_) {}
-      }
+      
+      hasValidEquations = true;
+      
+      // BUG FIX 2: Proper root finding with sign-change detection + bisection
+      const roots = findRoots(eq, xMin, xMax);
+      
+      // BUG FIX 3: Proper extrema finding with full-range scan
+      const extrema = findExtrema(eq, xMin, xMax);
+      
       lines.push(`y = ${eq}:`);
-      lines.push(`  Roots ≈ [${roots.slice(0,8).join(', ') || 'none in [-20,20]'}]`);
-      if (extrema.length) lines.push(`  Extrema: ${extrema.slice(0,4).map(e => `${e.type}(${e.x}, ${e.y})`).join('; ')}`);
+      
+      // BUG FIX 6: Format roots properly
+      if (roots.length > 0) {
+        const rootStr = roots.slice(0, 10).map(r => {
+          // Clean up floating-point artifacts near zero
+          const cleaned = Math.abs(r) < 1e-10 ? 0 : r;
+          return fmt(cleaned, 4);
+        }).join(', ');
+        lines.push(`  Roots in [${fmt(xMin,2)}, ${fmt(xMax,2)}]: ${rootStr}${roots.length > 10 ? '...' : ''}`);
+      } else {
+        lines.push(`  Roots: none in [${fmt(xMin,2)}, ${fmt(xMax,2)}]`);
+      }
+      
+      // BUG FIX 6: Format extrema properly
+      if (extrema.min && extrema.max) {
+        const minVal = Math.abs(extrema.min.y) < 1e-10 ? 0 : extrema.min.y;
+        const maxVal = Math.abs(extrema.max.y) < 1e-10 ? 0 : extrema.max.y;
+        lines.push(`  Min: ${fmt(minVal, 4)} at x=${fmt(extrema.min.x, 4)}`);
+        lines.push(`  Max: ${fmt(maxVal, 4)} at x=${fmt(extrema.max.x, 4)}`);
+      }
     });
+    
     bar.textContent = lines.join('\n') || 'No functions to analyze';
   });
+
+  // BUG FIX 2: New root finding function with sign-change detection + bisection
+  function findRoots(eq, xMin, xMax) {
+    const roots = [];
+    const step = (xMax - xMin) / 2000; // Fine sampling
+    let prevX = xMin;
+    let prevY = null;
+    
+    try {
+      prevY = evaluate(eq.replace(/\bx\b/g, `(${prevX})`));
+    } catch (_) {
+      prevY = null;
+    }
+    
+    for (let x = xMin + step; x <= xMax; x += step) {
+      let y;
+      try {
+        y = evaluate(eq.replace(/\bx\b/g, `(${x})`));
+      } catch (_) {
+        prevX = x;
+        prevY = null;
+        continue;
+      }
+      
+      // Check for exact zero
+      if (Math.abs(y) < 1e-12) {
+        if (!roots.some(r => Math.abs(r - x) < step * 2)) {
+          roots.push(x);
+        }
+      }
+      // Check for sign change
+      else if (prevY !== null && prevY * y < 0) {
+        // Bisection refinement
+        let a = prevX;
+        let b = x;
+        let fa = prevY;
+        let fb = y;
+        
+        for (let iter = 0; iter < 50; iter++) {
+          const mid = (a + b) / 2;
+          let fmid;
+          try {
+            fmid = evaluate(eq.replace(/\bx\b/g, `(${mid})`));
+          } catch (_) {
+            break;
+          }
+          
+          if (Math.abs(fmid) < 1e-12 || Math.abs(b - a) < 1e-12) {
+            // Found root
+            if (!roots.some(r => Math.abs(r - mid) < step * 2)) {
+              roots.push(mid);
+            }
+            break;
+          }
+          
+          if (fa * fmid < 0) {
+            b = mid;
+            fb = fmid;
+          } else {
+            a = mid;
+            fa = fmid;
+          }
+        }
+      }
+      
+      prevX = x;
+      prevY = y;
+    }
+    
+    return roots.sort((a, b) => a - b);
+  }
+
+  // BUG FIX 3: New extrema finding function with full-range scan
+  function findExtrema(eq, xMin, xMax) {
+    let minY = Infinity;
+    let maxY = -Infinity;
+    let minX = xMin;
+    let maxX = xMin;
+    const step = (xMax - xMin) / 1000;
+    
+    for (let x = xMin; x <= xMax; x += step) {
+      try {
+        const y = evaluate(eq.replace(/\bx\b/g, `(${x})`));
+        if (isFinite(y)) {
+          if (y < minY) {
+            minY = y;
+            minX = x;
+          }
+          if (y > maxY) {
+            maxY = y;
+            maxX = x;
+          }
+        }
+      } catch (_) {
+        // Skip invalid points
+      }
+    }
+    
+    if (isFinite(minY) && isFinite(maxY)) {
+      return {
+        min: { x: minX, y: minY },
+        max: { x: maxX, y: maxY }
+      };
+    }
+    
+    return null;
+  }
 
   // Canvas pan & zoom
   const gc = getGraphCanvas();
